@@ -8,6 +8,8 @@ or browse the internet.
 from __future__ import annotations
 
 import json
+import os
+import shutil
 import subprocess
 import tempfile
 import time
@@ -20,6 +22,29 @@ DEFAULT_CODEX_EFFORT = "medium"
 CODEX_REASONING_EFFORTS = ("low", "medium", "high", "xhigh", "max", "ultra")
 
 
+def _resolve_codex_binary() -> str:
+    """Resolve native codex.exe on Windows to avoid cmd.exe batch-wrapper stdin deadlocks."""
+    found = shutil.which("codex") or "codex"
+    p = Path(found)
+    if p.suffix.lower() in {".cmd", ".bat"}:
+        native = (
+            p.parent
+            / "node_modules"
+            / "@openai"
+            / "codex"
+            / "node_modules"
+            / "@openai"
+            / "codex-win32-x64"
+            / "vendor"
+            / "x86_64-pc-windows-msvc"
+            / "bin"
+            / "codex.exe"
+        )
+        if native.is_file():
+            return str(native)
+    return found
+
+
 class CodexCLIOfflineEvaluator(BaseOfflineEvaluator):
     """Wraps `codex exec` in strict offline, read-only, empty-dir mode."""
 
@@ -29,12 +54,16 @@ class CodexCLIOfflineEvaluator(BaseOfflineEvaluator):
     def __init__(
         self,
         model: str = "gpt-6-luna",
-        timeout: float = 240.0,
+        timeout: float | None = None,
         *,
         reasoning_effort: str | None = None,
     ) -> None:
         self.model = model
-        self.timeout = timeout
+        if timeout is None:
+            env_t = os.environ.get("P_ACCEPT_CODEX_TIMEOUT_S", "").strip()
+            self.timeout = float(env_t) if env_t else 480.0
+        else:
+            self.timeout = float(timeout)
         self.reasoning_effort = reasoning_effort if reasoning_effort is not None else DEFAULT_CODEX_EFFORT
         if self.reasoning_effort not in CODEX_REASONING_EFFORTS:
             raise ValueError(f"Invalid Codex reasoning effort: {self.reasoning_effort!r}")
@@ -65,11 +94,16 @@ class CodexCLIOfflineEvaluator(BaseOfflineEvaluator):
             t0 = time.perf_counter()
             with tempfile.TemporaryDirectory(prefix="p_accept_codex_") as tmpdir:
                 out_file = Path(tmpdir) / "last_msg.txt"
+                use_user_cfg = os.environ.get("P_ACCEPT_CODEX_USE_USER_CONFIG", "").strip().lower() in {
+                    "1",
+                    "true",
+                    "yes",
+                }
                 cmd = [
-                    "codex",
+                    _resolve_codex_binary(),
                     "exec",
                     "--ephemeral",
-                    "--ignore-user-config",
+                    *([] if use_user_cfg else ["--ignore-user-config"]),
                     "--skip-git-repo-check",
                     "--sandbox",
                     "read-only",
@@ -79,6 +113,7 @@ class CodexCLIOfflineEvaluator(BaseOfflineEvaluator):
                     'web_search="disabled"',
                     "-c",
                     f'model_reasoning_effort="{self.reasoning_effort}"',
+                    *(["-c", 'approval_policy="never"', "-c", "mcp_servers={}"] if use_user_cfg else []),
                     "-o",
                     str(out_file),
                 ]
@@ -91,20 +126,28 @@ class CodexCLIOfflineEvaluator(BaseOfflineEvaluator):
                             cmd.extend(["-i", str(img_p.resolve())])
                 cmd.append("-")
                 try:
-                    proc = subprocess.run(
-                        cmd,
-                        cwd=tmpdir,
-                        input=full_prompt,
-                        capture_output=True,
-                        encoding="utf-8",
-                        errors="replace",
-                        timeout=self.timeout,
-                        check=False,
-                    )
+                    in_file = Path(tmpdir) / "prompt_in.txt"
+                    so_file = Path(tmpdir) / "stdout.log"
+                    se_file = Path(tmpdir) / "stderr.log"
+                    in_file.write_text(full_prompt, encoding="utf-8")
+                    with in_file.open("rb") as fin, so_file.open("wb") as fso, se_file.open("wb") as fse:
+                        proc = subprocess.run(
+                            cmd,
+                            cwd=tmpdir,
+                            stdin=fin,
+                            stdout=fso,
+                            stderr=fse,
+                            timeout=self.timeout,
+                            check=False,
+                        )
                     latency = time.perf_counter() - t0
-                    raw_text = out_file.read_text(encoding="utf-8") if out_file.exists() else proc.stdout
+                    file_stdout = so_file.read_text(encoding="utf-8", errors="replace") if so_file.exists() else ""
+                    stdout_txt = file_stdout or (getattr(proc, "stdout", "") or "")
+                    file_stderr = se_file.read_text(encoding="utf-8", errors="replace") if se_file.exists() else ""
+                    stderr_txt = file_stderr or (getattr(proc, "stderr", "") or "")
+                    raw_text = out_file.read_text(encoding="utf-8", errors="replace") if out_file.exists() else stdout_txt
                     if proc.returncode != 0 and not raw_text.strip():
-                        err_msg = proc.stderr[-600:]
+                        err_msg = stderr_txt[-600:]
                         raise RuntimeError(f"codex exec rc={proc.returncode}: {err_msg}")
                     parsed = extract_json_object(raw_text)
                     return EvalResponse(
@@ -153,7 +196,7 @@ class ClaudeCLIOfflineEvaluator(BaseOfflineEvaluator):
             t0 = time.perf_counter()
             with tempfile.TemporaryDirectory(prefix="p_accept_claude_") as tmpdir:
                 cmd = [
-                    "claude",
+                    shutil.which("claude") or "claude",
                     "-p",
                     "--tools",
                     "",

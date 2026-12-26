@@ -114,15 +114,17 @@ def build_handoff_spec(
     eval_args: list[str],
     job_paths: dict[str, Path],
     tasks_path: Path | None = None,
+    concurrency: int = 3,
 ) -> dict[str, Any]:
     """Create the host-subagent handoff payload written to `handoff.json` on exit 3."""
+    eff_conc = max(1, min(5, int(concurrency)))
     workflow_script = ".agents/skills/p-accept/scripts/host_subagent_workflow.py"
     eff_tasks = tasks_path or (job_paths["subagent_dir"] / "tasks.json")
     progress_file = str(job_paths["progress_file"])
     handoff_json = str(job_paths["handoff_file"])
     skill_prompt = (
         f"Run ONE background `run_workflow` using ScriptPath `{workflow_script}` with "
-        f"`Args` loaded verbatim from `{handoff_json}` (`evaluate_args`, `concurrency: 3`, "
+        f"`Args` loaded verbatim from `{handoff_json}` (`evaluate_args`, `concurrency: {eff_conc}`, "
         f"`progress_file: \"{progress_file}\"`). Do NOT manually loop `invoke_subagent`. "
         f"The P-Accept GUI (job `{job_id}`) is watching `progress.jsonl` and `report.json` live."
     )
@@ -130,7 +132,7 @@ def build_handoff_spec(
         "status": "awaiting_host",
         "job_id": job_id,
         "evaluate_args": eval_args,
-        "concurrency": 3,
+        "concurrency": eff_conc,
         "tasks_path": str(eff_tasks),
         "progress_file": progress_file,
         "subagent_dir": str(job_paths["subagent_dir"]),
@@ -195,28 +197,47 @@ class SubprocessRunner:
             cur = env.get("PYTHONPATH", "")
             env["PYTHONPATH"] = f"{src_dir}{os.pathsep}{cur}" if cur else str(src_dir)
 
-        proc = subprocess.Popen(
-            self._cmd,
-            cwd=str(cwd or Path.cwd()),
-            env=env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            bufsize=1,
-            start_new_session=True,
-            shell=False,
-        )
+        popen_kwargs: dict[str, Any] = {
+            "cwd": str(cwd or Path.cwd()),
+            "env": env,
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.STDOUT,
+            "text": True,
+            "bufsize": 1,
+            "shell": False,
+        }
+        if sys.platform == "win32":
+            popen_kwargs["creationflags"] = (
+                getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+                | getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            )
+        else:
+            popen_kwargs["start_new_session"] = True
+        proc = subprocess.Popen(self._cmd, **popen_kwargs)
         with self._lock:
             self._proc = proc
         self._thread = threading.Thread(target=self._pump, args=(proc,), daemon=True)
         self._thread.start()
 
     def cancel(self, *, timeout_s: float = 5.0) -> None:
-        """Send SIGTERM to process group, then escalate to SIGKILL after timeout."""
+        """Send terminate/SIGTERM to process (or POSIX process group), then escalate to kill after timeout."""
         with self._lock:
             self._cancelled = True
             proc = self._proc
         if proc is None or proc.poll() is not None:
+            return
+        if sys.platform == "win32":
+            try:
+                proc.terminate()
+            except (ProcessLookupError, PermissionError, OSError):
+                return
+            try:
+                proc.wait(timeout=timeout_s)
+            except subprocess.TimeoutExpired:
+                try:
+                    proc.kill()
+                except (ProcessLookupError, PermissionError, OSError):
+                    return
             return
         try:
             os.killpg(os.getpgid(proc.pid), signal.SIGTERM)

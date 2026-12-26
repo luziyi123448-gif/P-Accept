@@ -2161,7 +2161,7 @@ def _render_via_matplotlib(payload: dict[str, Any], out_pdf: Path, *, lang: str 
             ):
                 import pymupdf
 
-                font_dir = resources.enter_context(tempfile.TemporaryDirectory())
+                font_dir = resources.enter_context(tempfile.TemporaryDirectory(ignore_cleanup_errors=True))
                 font_path = Path(font_dir) / "cjk.ttf"
                 font_path.write_bytes(pymupdf.Font("cjk").buffer)
                 font_cjk = FontProperties(fname=font_path)

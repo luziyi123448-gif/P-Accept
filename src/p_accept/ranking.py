@@ -2154,6 +2154,106 @@ def should_escalate_v41_stage_c(
     return bool(reasons), reasons
 
 
+def resolve_stage_c_excerpt_budget(
+    *,
+    is_v41: bool = True,
+    stage_c_max_chars: int | None = None,
+) -> tuple[int, int]:
+    """Return `(head_chars, tail_chars)` for Stage C excerpts, keeping upstream defaults when unset."""
+    if stage_c_max_chars is None:
+        return (28000, 14000) if is_v41 else (24000, 12000)
+    total = max(4000, int(stage_c_max_chars))
+    head = int(round(total * (2.0 / 3.0)))
+    return head, max(1000, total - head)
+
+
+def _is_stage_c_excerpt_truncated(ex_text: str) -> bool:
+    return any(
+        marker in ex_text
+        for marker in (
+            "[... middle text omitted",
+            "[... middle section omitted",
+            "[... appendix tail trimmed",
+            "[... technical appendix omitted",
+        )
+    )
+
+
+def _upgrade_stage_c_trunc_flag(text: str) -> str | None:
+    if "stage_c_truncated=True" in text:
+        return text
+    if "stage_c_truncated=False" in text:
+        return text.replace("stage_c_truncated=False", "stage_c_truncated=True", 1)
+    return None
+
+
+def _with_stage_c_visibility(brief: str, ex_text: str, *, is_v41: bool = True) -> str:
+    if not is_v41 or not _is_stage_c_excerpt_truncated(ex_text):
+        return brief
+    upgraded = _upgrade_stage_c_trunc_flag(brief)
+    if upgraded is not None:
+        return upgraded
+    if "Stage C Excerpt Visibility" in brief:
+        return brief
+    note = "- **Stage C Excerpt Visibility:** stage_c_truncated=True (do not penalize omitted tables/sections beyond Stage C excerpt)"
+    return f"{brief}\n{note}".strip()
+
+
+def prepare_v41_stage_c_paper_context(
+    blind_text: str,
+    brief: str,
+    *,
+    stage_c_max_chars: int | None = None,
+) -> tuple[str, str]:
+    """Build deterministic Stage C excerpt and visibility-annotated brief (shared by Wave 2 C1 and Stage C)."""
+    ex_head, ex_tail = resolve_stage_c_excerpt_budget(is_v41=True, stage_c_max_chars=stage_c_max_chars)
+    excerpt = _head_tail_excerpt(
+        blind_text, head_chars=ex_head, tail_chars=ex_tail, preserve_technical_appendix=True
+    )
+    return excerpt, _with_stage_c_visibility(brief, excerpt, is_v41=True)
+
+
+def queue_or_load_v41_prosecutor(
+    paper_key: str,
+    excerpt: str,
+    brief: str,
+    evaluator: BaseOfflineEvaluator,
+    *,
+    checkpoint: CheckpointStore | None = None,
+    p_sys: str | None = None,
+    p_dig: str | None = None,
+) -> dict[str, Any] | None:
+    """Return validated cached C1 Prosecutor payload or run/queue it identically across Wave 2 and Stage C."""
+    sys_p = p_sys if p_sys is not None else load_v41_prompt_text("v41_stage_c_prosecutor_system")
+    dig = p_dig if p_dig is not None else v41_prompt_digest("v41_stage_c_prosecutor_system")
+    p_usr = f"FACTUAL SKELETON DIGEST:\n{brief or 'N/A'}\n\nMANUSCRIPT EXCERPT:\n{excerpt}"
+    p_usr_sha = hashlib.sha256(p_usr.encode("utf-8")).hexdigest()[:16]
+    p_ck = CheckpointStore.make_key("v41_c1_pros", dig, *CheckpointStore.evaluator_key_parts(evaluator), p_usr_sha)
+    if checkpoint is not None:
+        c_p = checkpoint.get(p_ck)
+        if isinstance(c_p, dict) and isinstance(c_p.get("parsed"), dict):
+            try:
+                return validate_v41_prosecutor_payload(c_p["parsed"])
+            except ValueError:
+                pass
+    if getattr(evaluator, "is_host_subagent", False):
+        evaluator.queue_task(
+            cache_key=p_ck,
+            stage="stage_c_prosecutor",
+            result_field="parsed",
+            system_prompt=sys_p,
+            user_prompt=p_usr,
+            max_tokens=700,
+            record_template={"model": f"{evaluator.provider}:{evaluator.model}"},
+        )
+        return None
+    resp_p = evaluator.complete_json(sys_p, p_usr, temperature=0.0, max_tokens=700)
+    pros_parsed = validate_v41_prosecutor_payload(resp_p.parsed or {})
+    if checkpoint is not None:
+        checkpoint.put(p_ck, {"paper_key": paper_key, "parsed": pros_parsed})
+    return pros_parsed
+
+
 def run_direct_pairwise_verification(
     candidate_key: str,
     candidate_blind_text: str,
@@ -2176,6 +2276,7 @@ def run_direct_pairwise_verification(
     v41_c1_c2_candidate_only: bool = False,
     diagnostic_triangle: bool = False,
     stratum_sizes: Sequence[int] | None = None,
+    stage_c_max_chars: int | None = None,
 ) -> DirectPairwiseResult:
     """Run parallel, position-debiased head-to-head duels against Stage C anchors."""
     is_v41 = prompt_version == V41_PROMPT_VERSION
@@ -2191,45 +2292,15 @@ def run_direct_pairwise_verification(
     claims_ctx_lookup = dict(v41_claims_context_map or {})
     cand_meta = meta_lookup.get(candidate_key, "N/A")
 
-    ex_head = 28000 if is_v41 else 24000
-    ex_tail = 14000 if is_v41 else 12000
-
-    def _is_excerpt_truncated(ex_text: str) -> bool:
-        return any(
-            marker in ex_text
-            for marker in (
-                "[... middle text omitted",
-                "[... middle section omitted",
-                "[... appendix tail trimmed",
-                "[... technical appendix omitted",
-            )
-        )
-
-    def _upgrade_trunc_flag(text: str) -> str | None:
-        if "stage_c_truncated=True" in text:
-            return text
-        if "stage_c_truncated=False" in text:
-            return text.replace("stage_c_truncated=False", "stage_c_truncated=True", 1)
-        return None
-
-    def _with_stage_c_vis(brief: str, ex_text: str) -> str:
-        if not is_v41 or not _is_excerpt_truncated(ex_text):
-            return brief
-        upgraded = _upgrade_trunc_flag(brief)
-        if upgraded is not None:
-            return upgraded
-        if "Stage C Excerpt Visibility" in brief:
-            return brief
-        note = "- **Stage C Excerpt Visibility:** stage_c_truncated=True (do not penalize omitted tables/sections beyond Stage C excerpt)"
-        return f"{brief}\n{note}".strip()
+    ex_head, ex_tail = resolve_stage_c_excerpt_budget(is_v41=is_v41, stage_c_max_chars=stage_c_max_chars)
 
     def _neutral_defender_context(pk: str, pbrief: str, ex_text: str) -> str:
-        ex_trunc = _is_excerpt_truncated(ex_text)
+        ex_trunc = _is_stage_c_excerpt_truncated(ex_text)
         if pk in claims_ctx_lookup and claims_ctx_lookup[pk].strip():
             base_ctx = claims_ctx_lookup[pk].strip()
             if not (is_v41 and ex_trunc):
                 return base_ctx
-            upgraded = _upgrade_trunc_flag(base_ctx)
+            upgraded = _upgrade_stage_c_trunc_flag(base_ctx)
             if upgraded is not None:
                 return upgraded
             lines = base_ctx.splitlines()
@@ -2253,7 +2324,7 @@ def run_direct_pairwise_verification(
     )
     cand_sha = hashlib.sha256(cand_ex.encode("utf-8")).hexdigest()[:16]
     if candidate_key in brief_lookup or is_v41:
-        brief_lookup[candidate_key] = _with_stage_c_vis(brief_lookup.get(candidate_key, ""), cand_ex)
+        brief_lookup[candidate_key] = _with_stage_c_visibility(brief_lookup.get(candidate_key, ""), cand_ex, is_v41=is_v41)
 
     ref_ex_map: dict[str, str] = {}
     for ref_key, ref_text in anchor_refs:
@@ -2262,7 +2333,7 @@ def run_direct_pairwise_verification(
         )
         ref_ex_map[ref_key] = r_ex
         if ref_key in brief_lookup or is_v41:
-            brief_lookup[ref_key] = _with_stage_c_vis(brief_lookup.get(ref_key, ""), r_ex)
+            brief_lookup[ref_key] = _with_stage_c_visibility(brief_lookup.get(ref_key, ""), r_ex, is_v41=is_v41)
 
     # Optional context-isolated 3-step arbitration (C1 Prosecutor -> C2 Evidence-Bound Defender -> C3 Judge)
     defender_brief_lookup: dict[str, str] = {}
@@ -2280,29 +2351,11 @@ def run_direct_pairwise_verification(
 
         def _run_pd(item: tuple[str, str, str]) -> tuple[str, str, list[dict[str, Any]]]:
             pk, pex, pbrief = item
-            p_usr = f"FACTUAL SKELETON DIGEST:\n{pbrief or 'N/A'}\n\nMANUSCRIPT EXCERPT:\n{pex}"
-            p_usr_sha = hashlib.sha256(p_usr.encode("utf-8")).hexdigest()[:16]
-            p_ck = CheckpointStore.make_key("v41_c1_pros", p_dig, *CheckpointStore.evaluator_key_parts(evaluator), p_usr_sha)
-            pros_parsed = None
-            if checkpoint is not None:
-                c_p = checkpoint.get(p_ck)
-                if isinstance(c_p, dict) and isinstance(c_p.get("parsed"), dict):
-                    try:
-                        pros_parsed = validate_v41_prosecutor_payload(c_p["parsed"])
-                    except ValueError:
-                        pros_parsed = None
+            pros_parsed = queue_or_load_v41_prosecutor(
+                pk, pex, pbrief, evaluator, checkpoint=checkpoint, p_sys=p_sys, p_dig=p_dig
+            )
             if pros_parsed is None:
-                if getattr(evaluator, "is_host_subagent", False):
-                    evaluator.queue_task(
-                        cache_key=p_ck, stage="stage_c_prosecutor", result_field="parsed",
-                        system_prompt=p_sys, user_prompt=p_usr, max_tokens=700,
-                        record_template={"model": f"{evaluator.provider}:{evaluator.model}"},
-                    )
-                    return pk, "", []
-                resp_p = evaluator.complete_json(p_sys, p_usr, temperature=0.0, max_tokens=700)
-                pros_parsed = validate_v41_prosecutor_payload(resp_p.parsed or {})
-                if checkpoint is not None:
-                    checkpoint.put(p_ck, {"paper_key": pk, "parsed": pros_parsed})
+                return pk, "", []
 
             import json as _json
             charges_str = _json.dumps(pros_parsed, ensure_ascii=False, indent=2)
@@ -2374,7 +2427,10 @@ def run_direct_pairwise_verification(
                 pd_out = list(ex.map(_run_pd, paper_items))
         else:
             pd_out = [_run_pd(it) for it in paper_items]
-        if getattr(evaluator, "is_host_subagent", False) and evaluator.pending_tasks:
+        # In standard 4-paper mode, C3 Judge prompts include the Defender table, so pause here.
+        # In candidate-only mode (`v41_c1_c2_candidate_only=True`), C3 Judge prompts are provably
+        # independent of C1/C2, so keep queued C2/C1 task(s) in `evaluator` and coalesce with C3!
+        if getattr(evaluator, "is_host_subagent", False) and evaluator.pending_tasks and not v41_c1_c2_candidate_only:
             raise SubagentTasksPending("stage_c_isolated_pd", evaluator.consume_pending_tasks())
         # In candidate-only C1/C2 mode, keep C2 resolutions for severity/reporting while
         # withholding the Defender table from C3 Judge so Paper_A/B briefs stay symmetric.
@@ -2559,7 +2615,19 @@ def run_direct_pairwise_verification(
     else:
         duel_outputs = [_run_one_duel(j) for j in call_jobs]
     if getattr(evaluator, "is_host_subagent", False) and evaluator.pending_tasks:
-        raise SubagentTasksPending("stage_c", evaluator.consume_pending_tasks())
+        pending = evaluator.consume_pending_tasks()
+        p_stages = {str(t.get("stage") or "stage_c") for t in pending}
+        if p_stages == {"stage_c", "stage_c_defender"}:
+            bundle_stage = "stage_c3_plus_c2"
+        elif p_stages == {"stage_c", "stage_c_prosecutor"}:
+            bundle_stage = "stage_c3_plus_c1"
+        elif p_stages <= {"stage_c_prosecutor", "stage_c_defender"}:
+            bundle_stage = "stage_c_isolated_pd"
+        elif len(p_stages) == 1:
+            bundle_stage = next(iter(p_stages))
+        else:
+            bundle_stage = "stage_c3_plus_c2"
+        raise SubagentTasksPending(bundle_stage, pending)
 
     def _parse_signed(parsed: dict[str, Any], cand_is_a: bool) -> tuple[bool, float]:
         winner_raw = str(parsed.get("winner", "")).strip().upper()

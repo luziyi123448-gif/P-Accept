@@ -6,6 +6,7 @@ import argparse
 import copy
 import hashlib
 import json
+import re
 import shutil
 import sys
 import tempfile
@@ -20,12 +21,16 @@ import numpy as np
 import yaml
 
 from p_accept.blind import (
+    EVIDENCE_PROFILES,
+    VISION_MODES,
     RawPaper,
     _strip_preamble_keep_from_abstract,
     blind_paper,
     blind_pdf_file,
     compute_equalized_cohort_budget,
+    detect_pending_human_audit_gates,
     create_sealed_pool,
+    render_blind_evidence_montages,
     render_blind_page_montages,
 )
 from p_accept.calibration import (
@@ -103,6 +108,8 @@ from p_accept.ranking import (
     aggregate_pairwise_results,
     aggregate_rank_results,
     compute_symmetric_borda,
+    prepare_v41_stage_c_paper_context,
+    queue_or_load_v41_prosecutor,
     run_comparative_ranking,
     run_direct_pairwise_verification,
     select_stratified_pairwise_anchors,
@@ -444,6 +451,56 @@ def cmd_fetch_refs(args: argparse.Namespace) -> int:
     return 1
 
 
+def _pass_count(value: str) -> int:
+    count = int(value)
+    if count < 0:
+        raise argparse.ArgumentTypeError("pass count must be nonnegative")
+    return count
+
+
+def _audit_evaluator(model: str) -> BaseOfflineEvaluator:
+    spec, _ = resolve_evaluator_spec(model)
+    return create_evaluator(spec)
+
+
+def _audit_models(value: str) -> list[str]:
+    models = [spec.strip() for spec in value.split(",")]
+    if not all(models) or len(set(models)) != len(models):
+        raise argparse.ArgumentTypeError("Provide distinct, nonempty comma-separated evaluator specs")
+    return models
+
+
+def _verification_auditors(args: argparse.Namespace, passes: int) -> list[BaseOfflineEvaluator] | None:
+    if not passes:
+        return None
+    return [_audit_evaluator(spec) for spec in (args.blind_verify_models or [args.model])]
+
+
+def cmd_audit_blinding(args: argparse.Namespace) -> int:
+    """Emit a non-identifying receipt. Do not print leaked text or sealed provenance."""
+    try:
+        raw = blind_pdf_file(args.pdf)
+        paper = blind_paper(
+            raw, "Paper_01", strict=False, max_body_chars=args.max_chars,
+            evidence_profile=args.evidence_profile, preserve_technical_appendix=True,
+            verify_passes=args.verify_passes,
+            evaluator=_verification_auditors(args, args.verify_passes),
+        )
+    except (ValueError, OSError, RuntimeError) as exc:
+        print(f"Blinding audit could not complete ({type(exc).__name__})", file=sys.stderr)
+        return 2
+    records = paper.verification
+    has_text = bool(raw.raw_text.strip() and re.search(r"\w", re.sub(r"(?m)^#.*$", "", paper.blind_text)))
+    passed = paper.audit_passed and has_text
+    print(json.dumps({
+        "audit_passed": passed, "has_text": has_text, "char_count": paper.char_count,
+        "findings": [f.split(":", 1)[0] for f in paper.audit_findings],
+        "passes": len(records), "redactions": sum(len(r["redactions"]) for r in records),
+        "model_clean": records[-1]["reported"] == 0 if records else None,
+    }))
+    return 0 if passed else 1
+
+
 def cmd_blind(args: argparse.Namespace) -> int:
     cand = _load_candidate(Path(args.candidate))
     refs = load_local_pdf_dir(Path(args.refs_dir), venue=args.venue or "", limit=args.k)
@@ -458,6 +515,8 @@ def cmd_blind(args: argparse.Namespace) -> int:
         include_title=False,
         strict=True,
         preserve_technical_appendix=True,
+        verify_passes=args.blind_verify_passes,
+        evaluator=_verification_auditors(args, args.blind_verify_passes),
     )
     arena, manifest = pool.save(args.out_dir, args.sealed_dir)
     print(f"Blinded & shuffled {len(pool.papers)} papers (ALL passed automated leakage audit).")
@@ -485,6 +544,8 @@ def _run_single_model_stages(
     visibility_by_pid: dict[str, dict[str, Any]] | None = None,
     active_dims: tuple[str, ...] | None = None,
     dim_perm_limits: dict[str, int] | None = None,
+    speculative_c1_for_cand: bool = False,
+    stage_c_max_chars: int | None = None,
 ) -> tuple[TechnicalDossier, list[TechnicalDossier], Any]:
     """Run parallel Stage A dossiers and Stage B blind multi-permutation ranking for one evaluator."""
     ev = evaluator if evaluator is not None else create_evaluator(model_spec)
@@ -530,19 +591,42 @@ def _run_single_model_stages(
         stages = {str(t.get("stage") or "stage_a") for t in pending}
         pending_stage = next(iter(stages)) if len(stages) == 1 else "stage_a"
         raise SubagentTasksPending(pending_stage, pending)
-    rank_res = run_comparative_ranking(
-        cand_dossier,
-        ref_dossiers,
-        ev,
-        n_permutations=permutations,
-        seed=seed,
-        checkpoint=ckpt,
-        prompt_version=prompt_ver,
-        workers=workers,
-        independent_dims=independent_dims,
-        active_dims=active_dims,
-        dim_perm_limits=dim_perm_limits,
-    )
+    try:
+        rank_res = run_comparative_ranking(
+            cand_dossier,
+            ref_dossiers,
+            ev,
+            n_permutations=permutations,
+            seed=seed,
+            checkpoint=ckpt,
+            prompt_version=prompt_ver,
+            workers=workers,
+            independent_dims=independent_dims,
+            active_dims=active_dims,
+            dim_perm_limits=dim_perm_limits,
+        )
+    except SubagentTasksPending as b_pending:
+        if (
+            speculative_c1_for_cand
+            and b_pending.stage == "stage_b"
+            and getattr(ev, "is_host_subagent", False)
+        ):
+            cand_ex, cand_brief_vis = prepare_v41_stage_c_paper_context(
+                cand_blind_text,
+                cand_dossier.render_v41_stage_c_brief(),
+                stage_c_max_chars=stage_c_max_chars,
+            )
+            queue_or_load_v41_prosecutor(
+                cand.paper_id,
+                cand_ex,
+                cand_brief_vis,
+                ev,
+                checkpoint=ckpt,
+            )
+            c1_tasks = ev.consume_pending_tasks()
+            if c1_tasks:
+                raise SubagentTasksPending("stage_b_plus_c1", [*b_pending.tasks, *c1_tasks]) from b_pending
+        raise
     return cand_dossier, ref_dossiers, rank_res
 
 
@@ -647,6 +731,10 @@ def _run_blind_cohort_pipeline(
     post_stage_b_sanity: dict[str, Any] | None = None,
     codex_reasoning_effort: str | None = None,
     token_mode: str = DEFAULT_TOKEN_MODE,
+    evidence_profile: str = "default",
+    blind_verify_passes: int = 0,
+    blind_verify_models: list[str] | None = None,
+    vision_mode: str = "pages",
 ) -> tuple[TechnicalDossier, Any, list[tuple[str, TechnicalDossier, Any]], DirectPairwiseResult | None]:
     """Run blind Stage A + Stage B + Stage C over (candidate + K reference peers)."""
     import secrets as _secrets
@@ -666,7 +754,15 @@ def _run_blind_cohort_pipeline(
         else:
             evaluators_by_spec[m_spec] = create_evaluator(m_spec)
 
-    want_vision = use_vision and cand_path.suffix.lower() == ".pdf"
+    norm_vision_mode = "none" if not use_vision else str(vision_mode or "pages").strip().lower()
+    if norm_vision_mode not in VISION_MODES:
+        norm_vision_mode = "pages"
+    norm_evidence_profile = str(evidence_profile or "default").strip().lower()
+    if norm_evidence_profile not in EVIDENCE_PROFILES:
+        norm_evidence_profile = "default"
+    stage_c_max_chars = max_chars if norm_evidence_profile == "journal-full" else None
+
+    want_vision = (norm_vision_mode != "none") and cand_path.suffix.lower() == ".pdf"
     eff_vision = want_vision and any(
         getattr(ev, "supports_vision", True) for ev in evaluators_by_spec.values()
     )
@@ -681,12 +777,21 @@ def _run_blind_cohort_pipeline(
     use_diag_triangle = bool(is_v41 and norm_token_mode == "standard")
     c1_c2_cand_only = bool(is_v41 and is_low_token_mode)
     eff_max_chars, eff_max_montages = compute_equalized_cohort_budget(
-        refs, max_body_chars=max_chars, max_montages=3, preserve_technical_appendix=is_v41
+        refs,
+        max_body_chars=max_chars,
+        max_montages=3,
+        preserve_technical_appendix=is_v41,
+        evidence_profile=norm_evidence_profile,
     )
     if eff_max_chars < max_chars or eff_max_montages < 3:
         print(
             f"{stage_prefix}[0.5/4] Equalized cohort budget to {eff_max_chars:,} chars & {eff_max_montages} montage(s) "
             f"to match {venue} reference page format."
+        )
+    elif norm_evidence_profile == "journal-full":
+        print(
+            f"{stage_prefix}[0.5/4] Evidence profile 'journal-full': preserving up to {eff_max_chars:,} chars "
+            f"(Stage A & Stage C synchronized, vision_mode={norm_vision_mode})."
         )
 
     progress.emit_stage(
@@ -699,6 +804,10 @@ def _run_blind_cohort_pipeline(
     blind_by_pid: dict[str, str] = {}
     slot_by_pid: dict[str, int] = {}
     visibility_by_pid: dict[str, dict[str, Any]] = {}
+    auditors = None
+    if blind_verify_passes:
+        auditors = ([_audit_evaluator(spec) for spec in blind_verify_models]
+                    if blind_verify_models else [evaluators_by_spec[primary_model]])
     for slot_idx, (_, raw_p, _) in enumerate(all_raw_items, start=1):
         bp = blind_paper(
             raw_p,
@@ -707,7 +816,14 @@ def _run_blind_cohort_pipeline(
             include_title=False,
             strict=True,
             preserve_technical_appendix=is_v41,
+            evidence_profile=norm_evidence_profile,
+            verify_passes=blind_verify_passes,
+            evaluator=auditors,
         )
+        if bp.verification:
+            print(f"{stage_prefix}Blind verification {bp.anon_id}: {len(bp.verification)} passes, "
+                  f"{sum(len(r['redactions']) for r in bp.verification)} redactions, "
+                  f"clean final model pass={bp.verification[-1]['reported'] == 0}")
         blind_by_pid[raw_p.paper_id] = bp.blind_text
         slot_by_pid[raw_p.paper_id] = slot_idx
         visibility_by_pid[raw_p.paper_id] = bp.visibility
@@ -733,10 +849,15 @@ def _run_blind_cohort_pipeline(
         for _, raw_p, src_p in all_raw_items:
             slot_idx = slot_by_pid[raw_p.paper_id]
             if eff_vision and src_p is not None and src_p.suffix.lower() == ".pdf" and src_p.exists():
-                m_paths = render_blind_page_montages(
-                    src_p, Path(mdir) / f"doc_{slot_idx:02d}", max_montages=eff_max_montages
-                )
-                imgs_by_pid[raw_p.paper_id] = [str(mp) for mp in m_paths]
+                if norm_vision_mode == "figures":
+                    m_paths = render_blind_evidence_montages(
+                        src_p, Path(mdir) / f"doc_{slot_idx:02d}", max_montages=eff_max_montages
+                    )
+                else:
+                    m_paths = render_blind_page_montages(
+                        src_p, Path(mdir) / f"doc_{slot_idx:02d}", max_montages=eff_max_montages
+                    )
+                imgs_by_pid[raw_p.paper_id] = [str(mp) for mp in m_paths] if m_paths else None
             else:
                 imgs_by_pid[raw_p.paper_id] = None
 
@@ -761,6 +882,12 @@ def _run_blind_cohort_pipeline(
         )
         per_model_results: list[tuple[str, TechnicalDossier, Any]] = []
         primary_ref_dossiers: list[TechnicalDossier] = []
+        speculative_c1 = bool(
+            is_v41
+            and c1_c2_cand_only
+            and use_pairwise
+            and len(models_to_run) == 1
+        )
         for m_spec in models_to_run:
             c_dos, r_dossiers, r_res = _run_single_model_stages(
                 m_spec,
@@ -779,6 +906,8 @@ def _run_blind_cohort_pipeline(
                 evaluator=evaluators_by_spec[m_spec],
                 visibility_by_pid=visibility_by_pid,
                 dim_perm_limits=dim_perm_limits,
+                speculative_c1_for_cand=speculative_c1,
+                stage_c_max_chars=stage_c_max_chars,
             )
             per_model_results.append((m_spec, c_dos, r_res))
             if not primary_ref_dossiers:
@@ -893,6 +1022,7 @@ def _run_blind_cohort_pipeline(
                 v41_c1_c2_candidate_only=c1_c2_cand_only,
                 diagnostic_triangle=use_diag_triangle,
                 stratum_sizes=stratum_sizes,
+                stage_c_max_chars=stage_c_max_chars,
             )
             pw_results.append(r_pw)
         pairwise_res = aggregate_pairwise_results(pw_results)
@@ -1050,6 +1180,10 @@ def _run_stage2_oral_cohort(
             strict_pairwise=True,
             codex_reasoning_effort=getattr(args, "codex_reasoning_effort", None),
             token_mode=token_mode,
+            blind_verify_passes=getattr(args, "blind_verify_passes", 0),
+            blind_verify_models=getattr(args, "blind_verify_models", None),
+            evidence_profile=str(getattr(args, "evidence_profile", "default") or "default"),
+            vision_mode=str(getattr(args, "vision_mode", "pages") or "pages"),
         )
     except SubagentTasksPending:
         raise
@@ -1181,10 +1315,14 @@ def _load_stage1_pool(
     seed: int,
     auto_fetched: bool,
     comparison_preset: dict | None = None,
+    min_peer_pages: int | None = None,
 ) -> PoolAuditResult:
     """Use spare papers for selection only, then audit the exact Stage 1 cohort."""
     provenance = read_peer_provenance(refs_dir)
-    min_pages = min_pages_for_venue(venue) if auto_fetched else MIN_PEER_PAGES
+    if min_peer_pages is not None:
+        min_pages = max(1, int(min_peer_pages))
+    else:
+        min_pages = min_pages_for_venue(venue) if auto_fetched else MIN_PEER_PAGES
     query = f"{candidate.title}\n{candidate.abstract or candidate.raw_text[:2500]}".strip()
 
     def audit(peers: list[RawPaper]) -> PoolAuditResult:
@@ -1480,7 +1618,11 @@ def cmd_evaluate(args: argparse.Namespace) -> int:
     use_v2 = True
     prompt_ver = V41_PROMPT_VERSION
     max_chars = args.max_chars if args.max_chars is not None else 70000
-    use_vision = use_v2 and not getattr(args, "no_vision", False)
+    raw_vision_mode = str(getattr(args, "vision_mode", "pages") or "pages").strip().lower()
+    vision_mode = "none" if getattr(args, "no_vision", False) else raw_vision_mode
+    use_vision = use_v2 and (vision_mode != "none")
+    evidence_profile = str(getattr(args, "evidence_profile", "default") or "default").strip().lower()
+    min_peer_pages = getattr(args, "min_peer_pages", None)
     use_pairwise = use_v2 and not getattr(args, "no_pairwise", False)
     workers = max(1, int(getattr(args, "workers", 6)))
 
@@ -1496,6 +1638,29 @@ def cmd_evaluate(args: argparse.Namespace) -> int:
 
     cand_path = Path(args.candidate)
     cand = _load_candidate(cand_path)
+    pending_human_override = (getattr(args, "allow_pending_human_audit", None) or "").strip()
+    pending_human_findings = detect_pending_human_audit_gates(cand.raw_text)
+    if pending_human_findings and not pending_human_override:
+        progress.emit_stage(
+            "preflight",
+            "failed",
+            f"Candidate draft has {len(pending_human_findings)} pending human-audit gate(s)",
+        )
+        print(
+            format_protocol_block_error(
+                title=(
+                    "Incomplete candidate draft blocked: unexecuted human/clinical adjudication or "
+                    "source-verification gate(s) detected."
+                ),
+                violations=pending_human_findings[:6],
+                next_steps=[
+                    "Complete and lock the pending human adjudication / source verification (and update the manuscript) before running P-Accept blind review, because unfinished 0/N or PENDING_HUMAN_REVIEW signals act as draft fingerprints against published peers and distort P(Accept).",
+                    'Only if you explicitly intend to benchmark an unfinished draft anyway, re-run with: --allow-pending-human-audit "<user-approved reason>"',
+                ],
+            ),
+            file=sys.stderr,
+        )
+        return 2
     ref_selection = getattr(args, "ref_selection", "topic_matched")
     prior_yr = int(getattr(args, "ref_year", None) or ((args.year - 1) if args.year else 2025))
     required_k = max(min_k_req, eff_k) if not override_reason else max(3, eff_k)
@@ -1569,6 +1734,7 @@ def cmd_evaluate(args: argparse.Namespace) -> int:
     pool_audit = _load_stage1_pool(
         cand, refs_dir, venue=args.ref_venue, k=max(0, eff_k), ref_selection=ref_selection,
         seed=args.seed, auto_fetched=auto_fetched, comparison_preset=comparison_preset,
+        min_peer_pages=min_peer_pages,
     )
     refs = pool_audit.valid_refs
     enrich_peer_tiers_from_presets(
@@ -1738,6 +1904,10 @@ def cmd_evaluate(args: argparse.Namespace) -> int:
             post_stage_b_sanity=sanity_ctx,
             codex_reasoning_effort=getattr(args, "codex_reasoning_effort", None),
             token_mode=token_mode,
+            blind_verify_passes=getattr(args, "blind_verify_passes", 0),
+            blind_verify_models=getattr(args, "blind_verify_models", None),
+            evidence_profile=evidence_profile,
+            vision_mode=vision_mode,
         )
     except SubagentTasksPending as pending:
         return _handle_pending_subagent(pending)
@@ -1831,6 +2001,9 @@ def cmd_evaluate(args: argparse.Namespace) -> int:
         offline_isolation_mode="host_subagent" if is_host_subagent_run else "hard_sandbox",
         sanity_check=stage1_sanity,
         token_mode=token_mode,
+        evidence_profile=evidence_profile,
+        vision_mode=vision_mode,
+        min_peer_pages=min_peer_pages,
     )
 
     protocol_receipt["ref_venue"] = args.ref_venue
@@ -2365,6 +2538,7 @@ def cmd_wizard(args: argparse.Namespace) -> int:
         lang="en",
         allow_nonstandard_protocol=None,
         allow_weak_model=None,
+        allow_pending_human_audit=None,
         out=out_p,
     )
     print("\nStarting blind P-Accept v4.1 evaluation...\n")
@@ -2447,6 +2621,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_fetch.add_argument("--out-dir", required=True, help="Output folder for reference PDFs")
     p_fetch.set_defaults(func=cmd_fetch_refs)
 
+    p_audit = sub.add_parser("audit-blinding", help="Blind a PDF and emit a JSON audit receipt")
+    p_audit.add_argument("--pdf", required=True)
+    p_audit.add_argument("--verify-passes", "--blind-verify-passes", type=_pass_count, default=0)
+    p_audit.add_argument("--model", default="auto")
+    p_audit.add_argument("--evidence-profile", choices=EVIDENCE_PROFILES, default="journal-full")
+    p_audit.add_argument("--max-chars", type=int, default=70000)
+    p_audit.set_defaults(func=cmd_audit_blinding)
+
     p_blind = sub.add_parser("blind", help="Sanitize, shuffle, and audit a candidate + reference pool")
     p_blind.add_argument("--candidate", required=True, help="Path to candidate PDF or Markdown")
     p_blind.add_argument("--refs-dir", required=True, help="Directory of reference accepted PDFs")
@@ -2455,9 +2637,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_blind.add_argument("--max-chars", type=int, default=70000)
     p_blind.add_argument("--out-dir", required=True, help="Output directory for blind papers")
     p_blind.add_argument("--sealed-dir", default=None, help="Directory for sealed identity map")
+    p_blind.add_argument("--model", default="auto")
     p_blind.set_defaults(func=cmd_blind)
 
     p_eval = sub.add_parser("evaluate", help="Run full blind peer-anchored evaluation & calibrated P(Accept)")
+    for command in (p_eval, p_blind, p_audit):
+        command.add_argument("--blind-verify-models", type=_audit_models, metavar="SPEC[,SPEC...]",
+                             help="Sequential offline reviewers per verification pass (default: primary model)")
+    for command in (p_eval, p_blind):
+        command.add_argument("--blind-verify-passes", type=_pass_count, default=0,
+                             help="Maximum offline leak-review passes per paper (default 0)")
     p_eval.add_argument("--candidate", required=True, help="Path to candidate PDF or Markdown")
     p_eval.add_argument("--refs-dir", default=None, help="Directory of accepted reference PDFs (if omitted, auto-fetches via presets, OpenAlex, or arXiv!)")
     p_eval.add_argument("--oral-refs-dir", default=None, help="Optional local folder of top-tier Oral/Award PDFs for Stage 2 standing (defaults to <refs-dir>/oral or preset auto-fetch)")
@@ -2520,6 +2709,24 @@ def build_parser() -> argparse.ArgumentParser:
         help="Stage A/B/C prompt engine: v4_1 only (auto resolves to v4_1; legacy routes are disabled)",
     )
     p_eval.add_argument("--no-vision", action="store_true", help="Disable blind-masked PDF page images")
+    p_eval.add_argument(
+        "--vision-mode",
+        choices=list(VISION_MODES),
+        default="pages",
+        help="Visual blinding mode: pages (default blind-masked page montages), figures (standardized caption-anchored figure/table crops only), or none",
+    )
+    p_eval.add_argument(
+        "--evidence-profile",
+        choices=list(EVIDENCE_PROFILES),
+        default="default",
+        help="Text evidence budget profile: default (cohort-equalized conference budget) or journal-full (full synchronized Stage A/C text, Online Resources, and anonymized title-only reference digest)",
+    )
+    p_eval.add_argument(
+        "--min-peer-pages",
+        type=int,
+        default=None,
+        help=f"Override minimum PDF page count for local peer pools (default: venue policy or {MIN_PEER_PAGES}; values < {MIN_PEER_PAGES} require --allow-nonstandard-protocol)",
+    )
     p_eval.add_argument("--joint-dims", action="store_true", help="Legacy non-isolated ranking flag (blocked under v4_1)")
     p_eval.add_argument("--no-pairwise", action="store_true", help="Disable Stage C 3-anchor V/H E[H · ΔV] pairwise verification")
     p_eval.add_argument("--no-swap-pairwise", action="store_true", help="Run single-order instead of bidirectional A/B+B/A swapped pairwise duels in Stage C")
@@ -2547,6 +2754,12 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         metavar="REASON",
         help="Explicit user-approved reason required to use a lightweight/weak evaluator model or bypass a failed runtime peer-tier sanity check",
+    )
+    p_eval.add_argument(
+        "--allow-pending-human-audit",
+        default=None,
+        metavar="REASON",
+        help="Explicit user-approved reason required to bypass the pre-flight hard block on candidate drafts containing unexecuted human/clinical adjudication gates (e.g., 0/N pending audits, PENDING_HUMAN_REVIEW)",
     )
     p_eval.add_argument("--out", default=None, help="Output report path (.md or .pdf; writes .md, .json, and dashboard .pdf)")
     p_eval.set_defaults(func=cmd_evaluate)

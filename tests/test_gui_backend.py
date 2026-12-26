@@ -1006,6 +1006,69 @@ def test_catalog_iclr2027_telemetry_and_get_session_reload(gui_env: dict[str, An
     assert any(m.get("url") or m.get("pdf_url") or m.get("doi") for m in peers["matches"])
 
 
+def _pid_is_alive(pid: int) -> bool:
+    """Cross-platform process liveness check without Windows os.kill(pid, 0) CTRL_C_EVENT hazard."""
+    if sys.platform == "win32":
+        import ctypes
+        from ctypes import wintypes
+
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        STILL_ACTIVE = 259
+        ERROR_ACCESS_DENIED = 5
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+        kernel32.GetExitCodeProcess.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+
+        handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+        if not handle:
+            return ctypes.get_last_error() == ERROR_ACCESS_DENIED
+        try:
+            exit_code = wintypes.DWORD()
+            ok = kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code))
+            return bool(ok and exit_code.value == STILL_ACTIVE)
+        finally:
+            kernel32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def _force_terminate_pid(pid: int) -> None:
+    """Force-terminate a leaked child PID without broadcasting Windows console CTRL events."""
+    if sys.platform == "win32":
+        import ctypes
+        from ctypes import wintypes
+
+        PROCESS_TERMINATE = 0x0001
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
+        kernel32.TerminateProcess.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+
+        handle = kernel32.OpenProcess(PROCESS_TERMINATE, False, int(pid))
+        if handle:
+            try:
+                kernel32.TerminateProcess(handle, 1)
+            finally:
+                kernel32.CloseHandle(handle)
+        return
+    try:
+        os.kill(pid, 9)
+    except ProcessLookupError:
+        pass
+
+
 def test_cli_gui_background_launch_and_clean_shutdown(tmp_path: Path) -> None:
     workspace = tmp_path / "gui_ws"
     proc = subprocess.run(
@@ -1050,13 +1113,11 @@ def test_cli_gui_background_launch_and_clean_shutdown(tmp_path: Path) -> None:
         if pid is not None:
             deadline = time.monotonic() + 6.0
             while time.monotonic() < deadline:
-                try:
-                    os.kill(pid, 0)
-                    time.sleep(0.1)
-                except ProcessLookupError:
+                if not _pid_is_alive(pid):
                     break
+                time.sleep(0.1)
             else:
-                os.kill(pid, 9)
+                _force_terminate_pid(pid)
                 pytest.fail(f"Background GUI pid {pid} did not exit cleanly after /api/shutdown")
 
 

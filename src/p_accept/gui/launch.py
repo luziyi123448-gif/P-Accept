@@ -144,15 +144,21 @@ def _launch_background(cfg: LaunchConfig) -> int:
 
     try:
         with log_path.open("ab") as log_fh:
-            proc = subprocess.Popen(
-                _child_cmd(cfg, ready_path),
-                cwd=str(cfg.cwd),
-                stdin=subprocess.DEVNULL,
-                stdout=log_fh,
-                stderr=log_fh,
-                start_new_session=True,
-                close_fds=True,
-            )
+            popen_kwargs: dict[str, Any] = {
+                "cwd": str(cfg.cwd),
+                "stdin": subprocess.DEVNULL,
+                "stdout": log_fh,
+                "stderr": log_fh,
+                "close_fds": True,
+            }
+            if sys.platform == "win32":
+                popen_kwargs["creationflags"] = (
+                    getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+                    | getattr(subprocess, "DETACHED_PROCESS", 0)
+                )
+            else:
+                popen_kwargs["start_new_session"] = True
+            proc = subprocess.Popen(_child_cmd(cfg, ready_path), **popen_kwargs)
         info = _wait_for_ready(proc, ready_path, log_path)
     except RuntimeError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)

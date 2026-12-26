@@ -420,7 +420,7 @@ def _load_workflow_helpers():
     return wf_path, ns
 
 
-def test_host_subagent_workflow_syntax_and_concurrency_clamp():
+def test_host_subagent_workflow_syntax_and_concurrency_clamp(tmp_path: Path):
     wf_path, ns = _load_workflow_helpers()
     assert wf_path.is_file()
     clamp = ns["_clamp_concurrency"]
@@ -428,12 +428,29 @@ def test_host_subagent_workflow_syntax_and_concurrency_clamp():
     assert clamp(0) == 1
     assert clamp(-5) == 1
     assert clamp(3) == 3
-    assert clamp(4) == 4
-    assert clamp(99) == 4
+    assert clamp(5) == 5
+    assert clamp(99) == 5
     assert clamp("bad") == 3
     resolve_path = ns["_resolve_path"]
     base = wf_path.parent
     assert resolve_path("rel/tasks.json", base) == base / "rel/tasks.json"
+
+    # Windows ACK JSON prompt must properly escape backslashes so it is valid JSON!
+    win_out = Path(r"C:\work\out\ck_123.json")
+    win_prompt = ns["_build_disk_worker_prompt"](Path(r"C:\work\in\p.txt"), win_out, [])
+    m_ack = re.search(r"call `finish` with `(\{[^`]+\})`", win_prompt)
+    assert m_ack is not None
+    ack_parsed = json.loads(m_ack.group(1))
+    assert ack_parsed["status"] == "ok"
+    assert ack_parsed["output_path"] == str(win_out)
+
+    # _resolve_runner detects Windows .venv\Scripts\python.exe cleanly
+    win_py = tmp_path / ".venv" / "Scripts" / "python.exe"
+    win_py.parent.mkdir(parents=True, exist_ok=True)
+    win_py.write_text("", encoding="utf-8")
+    prefix, py_exe = ns["_resolve_runner"](tmp_path)
+    assert py_exe == win_py
+    assert prefix[0] == str(win_py)
 
 
 def test_host_subagent_workflow_waves_semaphore_and_stage_a_retry(tmp_path):
@@ -559,41 +576,53 @@ def test_host_subagent_workflow_waves_semaphore_and_stage_a_retry(tmp_path):
         try:
             await asyncio.sleep(0.01)
             m_out = re.search(r"directly to `([^`]+)` using `write_file`", prompt)
-            assert m_out is not None
-            out_path = Path(m_out.group(1))
-            key = out_path.stem
-            attempts[key] = attempts.get(key, 0) + 1
-            if key == "stage_a_ck_0" and attempts[key] == 1:
-                # Truncated Stage A JSON must fail validation and trigger cleanup + retry.
-                out_path.write_text('{"paper_id": "item_0", "title": "truncated', encoding="utf-8")
-            elif key.startswith("stage_a_"):
+            if m_out is not None:
+                # Disk-write mode (Stage A)
+                out_path = Path(m_out.group(1))
+                key = out_path.stem
+                attempts[key] = attempts.get(key, 0) + 1
+                if key == "stage_a_ck_0" and attempts[key] == 1:
+                    # Truncated Stage A JSON must fail validation and trigger cleanup + retry.
+                    out_path.write_text('{"paper_id": "item_0", "title": "truncated', encoding="utf-8")
+                    return {"status": "ok", "output_path": str(out_path)}
+                if key == "stage_a_ck_1":
+                    # Simulate valid disk artifact followed by transport crash (general recovery)
+                    out_path.write_text(
+                        json.dumps(_valid_stage_a_payload("item_1"), indent=2),
+                        encoding="utf-8",
+                    )
+                    raise RuntimeError("transient connection reset before finish ACK")
                 assert not out_path.exists()
                 idx_str = key.rsplit("_", 1)[-1]
                 out_path.write_text(
                     json.dumps(_valid_stage_a_payload(f"item_{idx_str}"), indent=2),
                     encoding="utf-8",
                 )
-            elif key.startswith("stage_b_"):
-                out_path.write_text(
-                    json.dumps({"ranking": [{"paper_id": "item_0", "rank": 1}]}),
-                    encoding="utf-8",
-                )
-            elif key.startswith("stage_c_prosecutor_"):
-                out_path.write_text(json.dumps({"charges": []}), encoding="utf-8")
-            elif key.startswith("stage_c_defender_"):
-                out_path.write_text(json.dumps({"resolutions": []}), encoding="utf-8")
-            else:
-                out_path.write_text(
-                    json.dumps(
-                        {
-                            "winner": "A",
-                            "margin_A_minus_B": 2,
-                            "verdict_reason": f"Decisive {role}",
-                        }
-                    ),
-                    encoding="utf-8",
-                )
-            return {"status": "ok", "output_path": str(out_path)}
+                return {"status": "ok", "output_path": str(out_path)}
+
+            # Inline structured return mode (Stage B, C1, C2, C3)
+            if role.startswith("stage_b"):
+                assert schema == ns["STAGE_B_SCHEMA"]
+                return {"ranking": ["item_0"], "brief_rationales": {"item_0": "Best"}}
+            if role.startswith("stage_c_prosecutor"):
+                assert schema == ns["STAGE_C_PROSECUTOR_SCHEMA"]
+                return {"charges": []}
+            if role.startswith("stage_c_defender"):
+                assert schema == ns["STAGE_C_DEFENDER_SCHEMA"]
+                return {
+                    "resolutions": [],
+                    "routing_override": {
+                        "override": False,
+                        "new_contribution_type": None,
+                        "new_evidence_paradigm": None,
+                        "evidence_reason": "None",
+                    },
+                }
+            return {
+                "winner": "A",
+                "margin_A_minus_B": 2,
+                "verdict_reason": f"Decisive {role}",
+            }
         finally:
             in_flight["cur"] -= 1
 
@@ -614,7 +643,7 @@ def test_host_subagent_workflow_waves_semaphore_and_stage_a_retry(tmp_path):
                     "--subagent-dir",
                     str(sub_dir),
                 ],
-                "concurrency": 99,  # Must be clamped to <= 4
+                "concurrency": 99,  # Must be clamped to <= 5
             },
             agent_fn=fake_agent_fn,
             phase_fn=lambda _label: None,
@@ -627,8 +656,9 @@ def test_host_subagent_workflow_waves_semaphore_and_stage_a_retry(tmp_path):
     assert res["status"] == "completed"
     assert len(res["waves"]) == 5
     assert [w["stage"] for w in res["waves"]] == [s for s, _ in wave_specs]
-    assert in_flight["peak"] <= 4
+    assert in_flight["peak"] <= 5
     assert attempts["stage_a_ck_0"] == 2
+    assert attempts["stage_a_ck_1"] == 1  # recovered on disk without retrying!
     assert len(wave_cursor["committed"]) == 5
 
 
@@ -723,6 +753,6 @@ def test_validate_stage_a_payload_and_routing_guidance():
     skill_md = (repo_root / ".agents" / "skills" / "p-accept" / "SKILL.md").read_text(encoding="utf-8")
     assert "run_workflow" in skill_md
     assert "host_subagent_workflow.py" in skill_md
-    assert "Semaphore(3~4)" in skill_md
+    assert "Semaphore(3~5)" in skill_md
     assert "/compact" in skill_md
 

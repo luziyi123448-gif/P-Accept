@@ -30,10 +30,13 @@ STAGE_DESCRIPTIONS: dict[str, str] = {
     "stage_a_ruler": "Stage A blind scoreless forensic audit & pre-comparison routing lock",
     "stage_a_v41": "Stage A blind factual skeleton & perturbation probe extraction (v4_1)",
     "stage_b": "Stage B blind multi-permutation aspect & overall ranking",
+    "stage_b_plus_c1": "Stage B blind aspect ranking + speculative candidate C1 prosecutor (mixed wave)",
     "stage_c": "Stage C blind bidirectional A/B + B/A pairwise duels",
     "stage_c_prosecutor": "Stage C1 blind isolated auto-slop / triviality prosecutor",
     "stage_c_defender": "Stage C2 evidence-bound defender resolution",
     "stage_c_isolated_pd": "Stage C isolated Prosecutor -> Defender verification",
+    "stage_c3_plus_c2": "Stage C3 bidirectional pairwise duels + candidate C2 defender (mixed wave)",
+    "stage_c3_plus_c1": "Stage C3 bidirectional pairwise duels + candidate C1 prosecutor (mixed wave)",
     "figure_review": "Figure review: a fixed checklist for the candidate's own figures (not part of P(Accept))",
 }
 
@@ -198,8 +201,8 @@ def export_subagent_tasks(
         "model_spec": model_spec,
         "checkpoint_path": str(Path(checkpoint_path).resolve()),
         "offline_rules": [
-            "Prefer a single background `run_workflow` script (Semaphore(3~4), A -> B -> C1 -> C2 -> C3 -> finalize, disk validation) when `run_workflow` is available; never manually loop `invoke_subagent` in the main chat turn.",
-            "Without `run_workflow`, advise `/compact` or a new conversation first if context is heavy, then run bounded batches of <= 3-4 isolated subagents with no shared history.",
+            "Prefer a single background `run_workflow` script (Semaphore(3~5), 3-wave A -> B+C1 -> C3+C2 in candidate-only modes or A -> B -> C1 -> C2 -> C3 in standard mode, Stage A disk validation) when `run_workflow` is available; never manually loop `invoke_subagent` in the main chat turn.",
+            "Without `run_workflow`, advise `/compact` or a new conversation first if context is heavy, then run bounded batches of <= 3-5 isolated subagents with no shared history.",
             "Do NOT pass candidate filenames, reference titles, refs_dir paths, or sealed manifests to subagents.",
             "Subagents MUST NOT use web search, browsing, or read any workspace files other than the task's listed masked image_paths.",
             "Persist & schema-validate Stage A JSON on disk before advancing waves to prevent truncation of nested objects.",

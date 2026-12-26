@@ -13,9 +13,12 @@ STAGE_NAME_MAP: dict[str, str] = {
     "stage_a_ruler": "stage_a",
     "stage_a_rubric": "stage_a",
     "stage_b": "stage_b",
+    "stage_b_plus_c1": "stage_b",
     "stage_c_prosecutor": "stage_c1",
     "stage_c_defender": "stage_c2",
     "stage_c_isolated_pd": "stage_c1",
+    "stage_c3_plus_c2": "stage_c3",
+    "stage_c3_plus_c1": "stage_c3",
     "stage_c": "stage_c3",
 }
 

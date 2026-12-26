@@ -1527,7 +1527,7 @@ def test_v41_save_and_min_modes_e2e_and_cross_validation(tmp_path: Path, monkeyp
         ])
     ) == 2
 
-    # Restore real create_evaluator before testing host:subagent E2E under save mode: 11 -> 6 -> 1 -> 1 -> 6 -> 0
+    # Restore real create_evaluator before testing host:subagent E2E under save mode: 3 waves (11 -> 7 -> 7 -> 0)
     monkeypatch.undo()
     monkeypatch.setattr(cli_mod, "lookup_venue_params", lambda *_a, **_kw: (0.25, 2.5, 3.0))
     sub_dir = tmp_path / "sub_save"
@@ -1540,7 +1540,7 @@ def test_v41_save_and_min_modes_e2e_and_cross_validation(tmp_path: Path, monkeyp
         "--no-pdf", "--out", str(out_sub),
     ]
     for expected_stage, expected_count in [
-        ("stage_a_v41", 11), ("stage_b", 6), ("stage_c_isolated_pd", 1), ("stage_c_isolated_pd", 1), ("stage_c", 6)
+        ("stage_a_v41", 11), ("stage_b_plus_c1", 7), ("stage_c3_plus_c2", 7)
     ]:
         assert cli_mod.cmd_evaluate(parser.parse_args(sub_argv)) == EXIT_SUBAGENT_PENDING
         b = json.loads((sub_dir / "tasks.json").read_text(encoding="utf-8"))
@@ -1908,3 +1908,162 @@ def test_step1_page_limit_pinning_and_direct_reject(tmp_path: Path, monkeypatch)
             ])
         )
     assert reached["called"] is True
+
+
+def test_v41_three_wave_min_replay_equivalence_sanity_gate_and_journal_full(tmp_path: Path, monkeypatch) -> None:
+    """Prove exact numerical replay equivalence of 3-wave min (7->7->7) vs synchronous execution,
+    preserve post-Stage-B sanity gating even with speculative C1, and verify journal-full Stage C sync."""
+    cand_pdf, refs_dir = _make_v41_cohort(tmp_path)
+    parser = cli_mod.build_parser()
+    monkeypatch.setattr(cli_mod, "lookup_venue_params", lambda *_a, **_kw: (0.25, 2.5, 3.0))
+
+    def _deterministic_answer(stage: str, usr_p: str, tpl: dict | None = None) -> dict:
+        if stage in ("stage_a", "stage_a_v41"):
+            m_p = re.search(r"PEER_TOK_(\d+)", usr_p)
+            tag = "CAND" if "CAND_HBM_TOK" in usr_p else f"PEER_{int(m_p.group(1)) if m_p else 9:02d}"
+            return _sample_v41_stage_a_payload(tag=tag)
+        if stage == "stage_b":
+            blocks = []
+            for chunk in usr_p.split("[Paper_")[1:]:
+                aid = "Paper_" + chunk[:2]
+                sc = 95 if "CAND" in chunk else (80 - int(re.search(r"PEER_(\d+)", chunk).group(1)))
+                blocks.append((aid, sc))
+            order = [a for a, _ in sorted(blocks, key=lambda x: (-x[1], x[0]))]
+            out = {"ranking": order}
+            if (tpl or {}).get("dim") == "overall" or "OVERALL MERIT" in usr_p:
+                out["brief_rationales"] = {order[0]: "Strongest."}
+            return out
+        if stage == "stage_c_prosecutor":
+            return {"charges": [{"charge_id": "Q1", "claim_id": "C1", "charge_type": "unablated_confounder", "manuscript_span": "Sec 2", "challenge": "Check."}]}
+        if stage == "stage_c_defender":
+            return {
+                "resolutions": [{"charge_id": "Q1", "verification_status": "supported", "impact": "none", "evidence_span": "Sec 3", "affected_claims": ["C1"], "resolution_note": "Verified."}],
+                "routing_override": {"override": False, "new_contribution_type": None, "new_evidence_paradigm": None, "evidence_reason": "None"},
+            }
+        cand_first = ("CAND_HBM_TOK" in usr_p) and ("PEER_TOK_" not in usr_p or usr_p.index("CAND_HBM_TOK") < usr_p.index("PEER_TOK_"))
+        return {
+            "value_comparison": "V",
+            "credibility_comparison": "H",
+            "routing_override_note": "None.",
+            "winner": "A" if cand_first else "B",
+            "verdict_reason": "Clear lead.",
+        }
+
+    # 1) Synchronous direct run (min mode)
+    class _SyncMock(BaseOfflineEvaluator):
+        provider, model = "mock", "gpt-6.2-sol"
+
+        def complete_json(self, system_prompt: str, user_prompt: str, **_kw):
+            if "Blind Evidence Prosecutor" in system_prompt:
+                st = "stage_c_prosecutor"
+            elif "Evidence-Bound Manuscript Defender" in system_prompt:
+                st = "stage_c_defender"
+            elif "[Paper_A]" in user_prompt:
+                st = "stage_c"
+            elif "routing_hypotheses" in user_prompt or "MANUSCRIPT TEXT:" in user_prompt:
+                st = "stage_a_v41"
+            else:
+                st = "stage_b"
+            return EvalResponse(model=self.model, provider=self.provider, raw_text="{}", parsed=_deterministic_answer(st, user_prompt))
+
+    out_sync = tmp_path / "sync_min.md"
+    monkeypatch.setattr(cli_mod, "create_evaluator", lambda spec, **_kw: _SyncMock())
+    assert cli_mod.cmd_evaluate(
+        parser.parse_args([
+            "evaluate", "--candidate", str(cand_pdf), "--refs-dir", str(refs_dir), "--no-oral",
+            "--venue", "ICML", "--year", "2026", "--ref-year", "2025", "--token-mode", "min",
+            "--model", "mock:gpt-6.2-sol", "--no-cache", "--no-pdf", "--seed", "42", "--out", str(out_sync),
+        ])
+    ) == 0
+    sync_payload = json.loads(out_sync.with_suffix(".json").read_text(encoding="utf-8"))
+
+    # 2) 3-wave host:subagent run (min mode: 7 -> 7 -> 7 -> 0)
+    monkeypatch.undo()
+    monkeypatch.setattr(cli_mod, "lookup_venue_params", lambda *_a, **_kw: (0.25, 2.5, 3.0))
+    sub_dir = tmp_path / "sub_min_3w"
+    ckpt_path = tmp_path / "sub_min_3w.jsonl"
+    out_3w = tmp_path / "host_min.md"
+    argv_3w = [
+        "evaluate", "--candidate", str(cand_pdf), "--refs-dir", str(refs_dir), "--no-oral",
+        "--venue", "ICML", "--year", "2026", "--ref-year", "2025", "--token-mode", "min",
+        "--model", "host:subagent", "--subagent-dir", str(sub_dir), "--checkpoint", str(ckpt_path),
+        "--no-pdf", "--seed", "42", "--out", str(out_3w),
+    ]
+    seen_waves: list[tuple[str, int]] = []
+    for _ in range(3):
+        assert cli_mod.cmd_evaluate(parser.parse_args(argv_3w)) == EXIT_SUBAGENT_PENDING
+        b = json.loads((sub_dir / "tasks.json").read_text(encoding="utf-8"))
+        seen_waves.append((b["stage"], len(b["tasks"])))
+        resp = {t["cache_key"]: _deterministic_answer(t["stage"], t["user_prompt"], t.get("record_template")) for t in b["tasks"]}
+        rp = tmp_path / f"resp_{len(seen_waves)}.json"
+        rp.write_text(json.dumps(resp), encoding="utf-8")
+        assert submit_subagent_results(sub_dir / "tasks.json", rp) == len(b["tasks"])
+    assert seen_waves == [("stage_a_v41", 7), ("stage_b_plus_c1", 7), ("stage_c3_plus_c2", 7)]
+    assert cli_mod.cmd_evaluate(parser.parse_args(argv_3w)) == 0
+    host_payload = json.loads(out_3w.with_suffix(".json").read_text(encoding="utf-8"))
+
+    # Exact replay equivalence assertions
+    assert host_payload["calibration"]["p_accept"] == sync_payload["calibration"]["p_accept"]
+    assert host_payload["calibration"]["p_single_shot"] == sync_payload["calibration"]["p_single_shot"]
+    assert host_payload["calibration"]["ci_low"] == sync_payload["calibration"]["ci_low"]
+    assert host_payload["calibration"]["ci_high"] == sync_payload["calibration"]["ci_high"]
+    assert host_payload["ranking"]["dim_percentiles"] == sync_payload["ranking"]["dim_percentiles"]
+    assert host_payload["ranking"]["dim_mean_ranks"] == sync_payload["ranking"]["dim_mean_ranks"]
+    assert host_payload["ranking"]["pl_margin"] == sync_payload["ranking"]["pl_margin"]
+    assert host_payload["pairwise"]["anchor_keys"] == sync_payload["pairwise"]["anchor_keys"]
+    assert host_payload["pairwise"]["stratum_sizes"] == sync_payload["pairwise"]["stratum_sizes"]
+    assert host_payload["pairwise"]["pw_win_rate"] == sync_payload["pairwise"]["pw_win_rate"]
+    assert host_payload["pairwise"]["defender_by_paper"] == sync_payload["pairwise"]["defender_by_paper"]
+    assert host_payload["dossier"]["fatal_flaw_severity"] == sync_payload["dossier"]["fatal_flaw_severity"]
+
+    # 3) Failed post-Stage-B sanity gate STILL halts with exit 2 BEFORE Wave 3 (C2/C3) even after Wave 2 (B+C1)!
+    monkeypatch.setattr(
+        cli_mod,
+        "_evaluate_cohort_sanity",
+        lambda **_kw: (
+            {"available": True},
+            {"status": "fail", "passed": False, "verified": False, "blocked": True, "summary": "Forced tier inversion", "summary_zh": "强行阻断", "alignment": {"available": True}},
+        ),
+    )
+    sub_dir_s = tmp_path / "sub_min_sanity"
+    ckpt_s = tmp_path / "sub_min_sanity.jsonl"
+    out_s = tmp_path / "sanity_blocked.md"
+    argv_s = [
+        "evaluate", "--candidate", str(cand_pdf), "--refs-dir", str(refs_dir), "--no-oral",
+        "--venue", "ICML", "--year", "2026", "--ref-year", "2025", "--token-mode", "min",
+        "--model", "host:subagent", "--subagent-dir", str(sub_dir_s), "--checkpoint", str(ckpt_s),
+        "--no-pdf", "--seed", "42", "--out", str(out_s),
+    ]
+    for w_idx in range(2):
+        assert cli_mod.cmd_evaluate(parser.parse_args(argv_s)) == EXIT_SUBAGENT_PENDING
+        b = json.loads((sub_dir_s / "tasks.json").read_text(encoding="utf-8"))
+        resp = {t["cache_key"]: _deterministic_answer(t["stage"], t["user_prompt"], t.get("record_template")) for t in b["tasks"]}
+        rp = tmp_path / f"resp_s_{w_idx}.json"
+        rp.write_text(json.dumps(resp), encoding="utf-8")
+        assert submit_subagent_results(sub_dir_s / "tasks.json", rp) == len(b["tasks"])
+    # On resume after Wave 2 (B+C1), sanity gate MUST return 2 and NOT create Wave 3 or report!
+    assert cli_mod.cmd_evaluate(parser.parse_args(argv_s)) == 2
+    assert not out_s.exists()
+
+    # 4) Synchronized Stage C budget under journal-full preserves middle Discussion 4.1 beyond 42k
+    seen_c3: list[str] = []
+
+    class _CaptureC3(BaseOfflineEvaluator):
+        provider, model = "mock", "gpt-6.2-sol"
+
+        def complete_json(self, system_prompt: str, user_prompt: str, **_kw):
+            seen_c3.append(user_prompt)
+            return EvalResponse(
+                model=self.model, provider=self.provider, raw_text="{}",
+                parsed={"value_comparison": "V", "credibility_comparison": "H", "routing_override_note": "None.", "winner": "A", "verdict_reason": "A."},
+            )
+
+    mid_marker = "UNIQUE_DISCUSSION_4_1_CLINICAL_EVIDENCE_SPAN"
+    long_55k = "## Abstract\nAbs.\n\n## Main Body\n" + ("A" * 30000) + f"\n\n4.1 Discussion\n{mid_marker}\n\n" + ("B" * 24000)
+    ranking_mod.run_direct_pairwise_verification(
+        "CAND", long_55k, [("REF", "## Abstract\nR.\n\n## Main Body\nShort ref.")],
+        _CaptureC3(), bidirectional=False, prompt_version=V41_PROMPT_VERSION,
+        stage_c_max_chars=70000,
+    )
+    assert seen_c3 and mid_marker in seen_c3[0]
+    assert "stage_c_truncated=True" not in seen_c3[0]

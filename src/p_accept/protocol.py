@@ -147,8 +147,14 @@ def validate_protocol_args(args: Any) -> list[str]:
         deviations.append(
             f"--ref-selection {ref_sel} != '{STANDARD_REF_SELECTION}' (skipped same-field peer matching)"
         )
-    if bool(getattr(args, "no_vision", False)):
+    vision_mode = str(getattr(args, "vision_mode", "pages") or "pages").strip().lower()
+    if bool(getattr(args, "no_vision", False)) or vision_mode == "none":
         deviations.append("--no-vision enabled (blind-masked page visual audit disabled)")
+    min_peer_pages = getattr(args, "min_peer_pages", None)
+    if min_peer_pages is not None and int(min_peer_pages) < MIN_PEER_PAGES:
+        deviations.append(
+            f"--min-peer-pages {int(min_peer_pages)} < {MIN_PEER_PAGES} (short-format peer page override)"
+        )
     if bool(getattr(args, "no_pairwise", False)):
         deviations.append("--no-pairwise enabled (Stage C V/H E[H · ΔV] pairwise duels disabled)")
     if bool(getattr(args, "no_swap_pairwise", False)):
@@ -403,6 +409,9 @@ def build_protocol_receipt(
     prior_snapshot_id: str | None = None,
     prior_cutoff_ts: int | None = None,
     token_mode: str = DEFAULT_TOKEN_MODE,
+    evidence_profile: str = "default",
+    vision_mode: str = "pages",
+    min_peer_pages: int | None = None,
 ) -> dict[str, Any]:
     """Build a tamper-visible Protocol Compliance Receipt embedded in JSON/MD/PDF reports."""
     norm_token_mode = normalize_token_mode(token_mode)
@@ -451,6 +460,9 @@ def build_protocol_receipt(
         "ref_source": ref_source,
         "ref_year": ref_year,
         "vision": bool(vision),
+        "vision_mode": str(vision_mode),
+        "evidence_profile": str(evidence_profile),
+        **({"min_peer_pages": int(min_peer_pages)} if min_peer_pages is not None else {}),
         "independent_dims": bool(independent_dims),
         "pairwise": bool(pairwise),
         "bidirectional_pairwise": bool(bidirectional_pairwise),
